@@ -92,7 +92,6 @@ class FFmpegCommandBuilder(abc.ABC):
             "-hide_banner",
             "-user_agent", FFMPEG_USER_AGENT,
             "-protocol_whitelist", "rtmp,crypto,file,http,https,tcp,tls,udp,rtp,httpproxy",
-            "-thread_queue_size", "1024",
             "-analyzeduration", config["analyzeduration"],
             "-probesize", config["probesize"],
             "-fflags", "+discardcorrupt+igndts",

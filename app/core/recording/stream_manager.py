@@ -571,7 +571,8 @@ class LiveStreamRecorder:
             if return_code not in safe_return_codes:
                 error_output = stderr.decode(errors="replace").strip()
                 if error_output:
-                    logger.error(f"FFmpeg Stderr Output: {error_output.splitlines()[-1]}")
+                    error_tail = "\n".join(error_output.splitlines()[-10:])
+                    logger.error(f"FFmpeg Stderr Output:\n{error_tail}")
                 if not self.recording.is_recording:
                     self._handle_recording_error(record_name, self._["record_stream_error"])
 
