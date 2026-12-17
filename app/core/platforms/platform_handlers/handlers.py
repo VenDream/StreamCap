@@ -1,6 +1,12 @@
+import json
+import urllib.parse
+
 import streamget
 from deprecated import deprecated
+from streamget.platforms.douyin.ab_sign import ab_sign
+from streamget.requests.async_http import async_req
 
+from ....utils.logger import logger
 from ....utils.utils import trace_error_decorator
 from .base import PlatformHandler, StreamData
 
@@ -40,6 +46,102 @@ class DouyinHandler(PlatformHandler):
         super().__init__(proxy, cookies, record_quality, platform)
         self.live_stream: streamget.DouyinLiveStream | None = None
 
+    @staticmethod
+    def _extract_origin_metrics(room_data: dict) -> tuple[int, int]:
+        try:
+            stream_data = room_data["stream_url"]["live_core_sdk_data"]["pull_data"]["stream_data"]
+            origin_main = json.loads(stream_data)["data"]["origin"]["main"]
+            sdk_params = origin_main.get("sdk_params")
+            if isinstance(sdk_params, str):
+                sdk_params = json.loads(sdk_params)
+            if not isinstance(sdk_params, dict):
+                return 0, 0
+
+            resolution = str(sdk_params.get("resolution") or "")
+            pixels = 0
+            if "x" in resolution:
+                width, height = resolution.lower().split("x", 1)
+                if width.isdigit() and height.isdigit():
+                    pixels = int(width) * int(height)
+            vbitrate = int(sdk_params.get("vbitrate") or 0)
+            return pixels, vbitrate
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return 0, 0
+
+    def _should_upgrade_via_reflow(self, room_data: dict) -> bool:
+        if room_data.get("status") != 2 or room_data.get("stream_orientation") == 2:
+            return False
+
+        origin_pixels, _ = self._extract_origin_metrics(room_data)
+        extra = (room_data.get("stream_url") or {}).get("extra") or {}
+        extra_pixels = int(extra.get("width") or 0) * int(extra.get("height") or 0)
+        if extra_pixels > 0 and origin_pixels < extra_pixels:
+            return True
+        return not self.cookies and origin_pixels <= 720 * 1280
+
+    async def _fetch_reflow_room_data(self, room_id: str, sec_uid: str) -> dict | None:
+        if not self.live_stream:
+            return None
+
+        app_params = {
+            "verifyFp": "verify_lxj5zv70_7szNlAB7_pxNY_48Vh_ALKF_GA1Uf3yteoOY",
+            "type_id": "0",
+            "live_id": "1",
+            "room_id": room_id,
+            "sec_user_id": sec_uid,
+            "version_code": "99.99.99",
+            "app_id": "1128",
+            "is_need_double_stream": True,
+        }
+        api = "https://webcast.amemv.com/webcast/room/reflow/info/?" + urllib.parse.urlencode(app_params)
+        api += "&a_bogus=" + ab_sign(urllib.parse.urlparse(api).query, self.live_stream.mobile_headers["user-agent"])
+        json_str = await async_req(api, proxy_addr=self.proxy, headers=self.live_stream.mobile_headers)
+        if not json_str:
+            return None
+
+        app_room = json.loads(json_str).get("data", {}).get("room")
+        if not isinstance(app_room, dict) or app_room.get("status") != 2:
+            return None
+
+        stream_url = app_room.get("stream_url")
+        if not isinstance(stream_url, dict):
+            return None
+
+        stream_data = stream_url["live_core_sdk_data"]["pull_data"]["stream_data"]
+        origin_data = json.loads(stream_data)["data"]["origin"]["main"]
+        sdk_params = origin_data.get("sdk_params")
+        if isinstance(sdk_params, str):
+            sdk_params = json.loads(sdk_params)
+        origin_codec = (sdk_params.get("VCodec") if isinstance(sdk_params, dict) else None) or ""
+        stream_url["hls_pull_url_map"] = {
+            "ORIGIN": origin_data["hls"] + "&codec=" + origin_codec,
+            **stream_url["hls_pull_url_map"],
+        }
+        stream_url["flv_pull_url"] = {
+            "ORIGIN": origin_data["flv"] + "&codec=" + origin_codec,
+            **stream_url["flv_pull_url"],
+        }
+        return app_room
+
+    async def _maybe_upgrade_web_stream(self, room_data: dict) -> dict:
+        if not self._should_upgrade_via_reflow(room_data):
+            return room_data
+
+        room_id = room_data.get("id_str")
+        sec_uid = (room_data.get("owner") or {}).get("sec_uid")
+        if not room_id or not sec_uid:
+            return room_data
+
+        try:
+            app_room = await self._fetch_reflow_room_data(str(room_id), str(sec_uid))
+        except Exception as e:
+            logger.debug(f"Douyin reflow stream upgrade skipped: {e}")
+            return room_data
+
+        if app_room and self._extract_origin_metrics(app_room) > self._extract_origin_metrics(room_data):
+            room_data["stream_url"] = app_room["stream_url"]
+        return room_data
+
     @trace_error_decorator
     async def get_stream_info(self, live_url: str) -> StreamData:
         """
@@ -52,6 +154,7 @@ class DouyinHandler(PlatformHandler):
             json_data = await self.live_stream.fetch_app_stream_data(url=live_url)
         else:
             json_data = await self.live_stream.fetch_web_stream_data(url=live_url)
+            json_data = await self._maybe_upgrade_web_stream(json_data)
         return await self.live_stream.fetch_stream_url(json_data, self.record_quality)
 
 
